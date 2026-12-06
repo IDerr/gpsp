@@ -996,7 +996,11 @@ static const u8 obj_dim_table[3][4][2] = {
   { {8, 16}, {8, 32}, {16, 32}, {32, 64} }
 };
 
-static u8 obj_priority_list[5][160][128];
+// Room for the 128 OBJs plus the extra pieces added by promote_obj_row().
+#define OBJ_LIST_MAX 192
+static u8 obj_priority_list[5][160][OBJ_LIST_MAX];
+// Horizontal range [lo, hi) each list entry is drawn in (0..240 by default).
+static u8 obj_priority_clip[5][160][OBJ_LIST_MAX][2];
 static u8 obj_priority_count[5][160];
 static u8 obj_alpha_count[160];
 
@@ -1465,16 +1469,21 @@ inline static void render_sprite(
 // This function assumes that order_obj has been called to prepare the objects.
 template <typename stype, rendtype rdtype>
 void render_scanline_objs(
-  u32 priority, u32 start, u32 end, void *raw_ptr, const u16* palptr
+  u32 priority, u32 seg_start, u32 seg_end, void *raw_ptr, const u16* palptr
 ) {
   stype *scanline = (stype*)raw_ptr;
   s32 vcount = read_ioreg(REG_VCOUNT);
   s32 objn;
   u32 objcnt = obj_priority_count[priority][vcount];
   u8 *objlist = obj_priority_list[priority][vcount];
+  u8 (*objclip)[2] = obj_priority_clip[priority][vcount];
 
   // Render all the visible objects for this priority (back to front)
   for (objn = objcnt-1; objn >= 0; objn--) {
+    u32 start = MAX(seg_start, (u32)objclip[objn][0]);
+    u32 end = MIN(seg_end, (u32)objclip[objn][1]);
+    if (start >= end)
+      continue;
     // Objects in the list are pre-filtered and sorted in the appropriate order
     u32 objoff = objlist[objn];
     const t_oam *oamentry = &((t_oam*)oam_ram)[objoff];
@@ -1551,6 +1560,98 @@ void render_scanline_objs(
   }
 }
 
+
+// GBA quirk (mGBA emulates it too): sprites are composed in OAM order and a
+// later sprite with a better priority hands its priority to the sprite pixels
+// already drawn under it, even through its transparent pixels. Golden Sun puts
+// blank priority-1 sprites along ledges so the hero (priority 3) shows in
+// front of the ledge BG layer (priority 2).
+// Per row, the covered part of such a sprite is moved to the better
+// priority's list (as a clipped extra entry, drawn below that list's own
+// sprites, like on hardware). Affine and OBJ-window covers are ignored.
+static void insert_obj_entry(u32 prio, u32 row, u32 pos, u32 num, u32 lo, u32 hi)
+{
+  u32 cnt = obj_priority_count[prio][row];
+  if (cnt >= OBJ_LIST_MAX)
+    return;
+  memmove(&obj_priority_list[prio][row][pos + 1], &obj_priority_list[prio][row][pos], cnt - pos);
+  memmove(&obj_priority_clip[prio][row][pos + 1], &obj_priority_clip[prio][row][pos], (cnt - pos) * 2);
+  obj_priority_list[prio][row][pos] = num;
+  obj_priority_clip[prio][row][pos][0] = lo;
+  obj_priority_clip[prio][row][pos][1] = hi;
+  obj_priority_count[prio][row] = cnt + 1;
+}
+
+static void promote_obj_row(u32 row)
+{
+  struct { u8 num, prio, cover; s16 x0, x1; } spr[128], t;
+  u32 n = 0, p, i, j, x;
+
+  for (p = 0; p < 4; p++) {
+    for (i = 0; i < obj_priority_count[p][row]; i++) {
+      const t_oam *oam = &((t_oam*)oam_ram)[obj_priority_list[p][row][i]];
+      u16 a0 = eswap16(oam->attr0), a1 = eswap16(oam->attr1);
+      s32 x0 = (s32)(a1 << 23) >> 23;
+      s32 w = obj_dim_table[a0 >> 14][a1 >> 14][0];
+      if ((a0 & 0x300) == 0x300)
+        w *= 2;
+      spr[n].num = obj_priority_list[p][row][i];
+      spr[n].prio = p;
+      spr[n].cover = !(a0 & 0x100);
+      spr[n].x0 = MAX(x0, 0);
+      spr[n].x1 = MIN(x0 + w, 240);
+      n++;
+    }
+  }
+  if (n < 2)
+    return;
+  for (i = 1; i < n; i++) {  // OAM order
+    t = spr[i];
+    for (j = i; j > 0 && spr[j - 1].num > t.num; j--)
+      spr[j] = spr[j - 1];
+    spr[j] = t;
+  }
+
+  // Latest sprites first, so earlier ones land below them in the lists.
+  for (i = n; i-- > 0;) {
+    u8 eff[240];
+    u32 sp = spr[i].prio, pos, first = 1;
+    s32 x0 = spr[i].x0, x1 = spr[i].x1, run;
+    bool promoted = false;
+    if (!sp || x0 >= x1)
+      continue;
+    for (x = x0; x < (u32)x1; x++)
+      eff[x] = sp;
+    for (j = i + 1; j < n; j++) {
+      if (spr[j].cover && spr[j].prio < sp && spr[j].x0 < x1 && spr[j].x1 > x0) {
+        for (x = MAX(spr[j].x0, x0); x < (u32)MIN(spr[j].x1, x1); x++)
+          eff[x] = MIN(eff[x], spr[j].prio);
+        promoted = true;
+      }
+    }
+    if (!promoted)
+      continue;
+
+    for (pos = 0; obj_priority_list[sp][row][pos] != spr[i].num; pos++);
+    obj_priority_clip[sp][row][pos][0] = obj_priority_clip[sp][row][pos][1] = 0;
+    for (run = x0; run < x1;) {
+      s32 e = run;
+      while (e < x1 && eff[e] == eff[run])
+        e++;
+      if (eff[run] == sp) {
+        if (first) {
+          obj_priority_clip[sp][row][pos][0] = run;
+          obj_priority_clip[sp][row][pos][1] = e;
+          first = 0;
+        } else
+          insert_obj_entry(sp, row, ++pos, spr[i].num, run, e);
+      } else
+        insert_obj_entry(eff[run], row, obj_priority_count[eff[run]][row],
+                         spr[i].num, run, e);
+      run = e;
+    }
+  }
+}
 
 // Goes through the object list in the OAM (from #127 to #0) and adds objects
 // into a sorted list by priority for the current row.
@@ -1633,6 +1734,8 @@ static void order_obj(u32 video_mode)
             if (rend_cycles[row] < max_rend_cycles) {
               u32 cur_cnt = obj_priority_count[obj_priority][row];
               obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
+              obj_priority_clip[obj_priority][row][cur_cnt][0] = 0;
+              obj_priority_clip[obj_priority][row][cur_cnt][1] = 240;
               obj_priority_count[obj_priority][row] = cur_cnt + 1;
               rend_cycles[row] += cyccnt;
               // Mark the row as having semi-transparent objects
@@ -1650,6 +1753,8 @@ static void order_obj(u32 video_mode)
             if (rend_cycles[row] < max_rend_cycles) {
               u32 cur_cnt = obj_priority_count[obj_priority][row];
               obj_priority_list[obj_priority][row][cur_cnt] = obj_num;
+              obj_priority_clip[obj_priority][row][cur_cnt][0] = 0;
+              obj_priority_clip[obj_priority][row][cur_cnt][1] = 240;
               obj_priority_count[obj_priority][row] = cur_cnt + 1;
               rend_cycles[row] += cyccnt;
             }
@@ -1659,6 +1764,9 @@ static void order_obj(u32 video_mode)
       }
     }
   }
+
+  for (row = 0; row < 160; row++)
+    promote_obj_row(row);
 }
 
 u32 layer_order[16];
