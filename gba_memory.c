@@ -2071,11 +2071,15 @@ const dma_region_type dma_region_map[17] =
 #define dma_read_ext(type, tfsize)                                            \
   read_value = read_memory##tfsize(type##_ptr)                                \
 
+/* A write over translated code only invalidates it if the value changes:
+   games often DMA the same routine again over itself. */
 #define dma_write_iwram(type, tfsize)                                         \
+  if (address##tfsize(iwram, type##_ptr & 0x7FFF) &&                          \
+      address##tfsize(iwram + 0x8000, type##_ptr & 0x7FFF) !=                 \
+        (u##tfsize)eswap##tfsize(read_value))                                 \
+    alerts |= CPU_ALERT_SMC;                                                  \
   address##tfsize(iwram + 0x8000, type##_ptr & 0x7FFF) =                      \
                                           eswap##tfsize(read_value);          \
-  if (address##tfsize(iwram, type##_ptr & 0x7FFF))                            \
-    alerts |= CPU_ALERT_SMC;                                                  \
 
 #define dma_write_vram(type, tfsize) {                                        \
   u32 wraddr = type##_ptr & 0x1FFFF;                                          \
@@ -2096,9 +2100,11 @@ const dma_region_type dma_region_map[17] =
   write_memory##tfsize(type##_ptr, read_value)                                \
 
 #define dma_write_ewram(type, tfsize)                                         \
-  address##tfsize(ewram, type##_ptr & 0x3FFFF) = eswap##tfsize(read_value);   \
-  if (address##tfsize(ewram, (type##_ptr & 0x3FFFF) + 0x40000))               \
+  if (address##tfsize(ewram, (type##_ptr & 0x3FFFF) + 0x40000) &&             \
+      address##tfsize(ewram, type##_ptr & 0x3FFFF) !=                         \
+        (u##tfsize)eswap##tfsize(read_value))                                 \
     alerts |= CPU_ALERT_SMC;                                                  \
+  address##tfsize(ewram, type##_ptr & 0x3FFFF) = eswap##tfsize(read_value);   \
 
 #define print_line()                                                          \
   dma_print(src_op, dest_op, tfsize);                                         \
